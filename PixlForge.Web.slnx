@@ -2,4 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/PixlForge.Api/PixlForge.Api.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/PixlForge.Api.Tests/PixlForge.Api.Tests.csproj" />
+  </Folder>
 </Solution>

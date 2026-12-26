@@ -91,28 +91,32 @@ function Workspace() {
   const [newProjectName, setNewProjectName] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [busy, setBusy] = useState("");
+  const [accessError, setAccessError] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const api = useCallback(async <T,>(path: string, init: RequestInit = {}): Promise<T> => {
+  const request = useCallback(async (path: string, init: RequestInit = {}) => {
     const token = await getAccessToken();
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${token}`);
     if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
     const response = await fetch(path, { ...init, headers });
     if (!response.ok) {
-      if (response.status === 401) {
-        const debug = await fetch("/api/auth/debug", { headers: { Authorization: `Bearer ${token}` } })
-          .then((debugResponse) => debugResponse.ok ? debugResponse.json() : null)
-          .catch(() => null);
-        if (debug) {
-          throw new Error(`Request failed: 401 ${JSON.stringify(debug)}`);
-        }
+      if (response.status === 401 && response.headers.has("www-authenticate")) {
+        const message = "PixlForge could not verify your session. Sign out and sign in again.";
+        setAccessError(message);
+        throw new Error(message);
       }
       const text = await response.text();
+      if ((response.status === 403 || response.status === 503) && response.headers.get("content-type")?.startsWith("text/plain")) {
+        setAccessError(text);
+      }
       throw new Error(text || `Request failed: ${response.status}`);
     }
-    return response.json() as Promise<T>;
+    return response;
   }, [getAccessToken]);
+
+  const api = useCallback(async <T,>(path: string, init?: RequestInit): Promise<T> =>
+    (await request(path, init)).json(), [request]);
 
   const load = useCallback(async () => {
     const [nextState, nextSecrets] = await Promise.all([
@@ -156,6 +160,16 @@ function Workspace() {
     );
   }
 
+  if (accessError) return (
+    <main className="setup">
+      <h1>PixlForge access</h1>
+      <p>{accessError}</p>
+      <div className="actions">
+        <button type="button" onClick={() => window.location.reload()}>Try again</button>
+        <button type="button" className="secondary" onClick={() => signOut({ returnTo: window.location.origin })}>Sign out</button>
+      </div>
+    </main>
+  );
   if (!state) return <Setup title="Loading workspace" detail={status} />;
 
   async function mutate<T>(label: string, action: () => Promise<T>, after?: (value: T) => void) {
@@ -181,8 +195,6 @@ function Workspace() {
       setState((current) => current ? { ...current, settings } : current);
     });
   }
-
-  const assetUrl = (assetId: string) => `/api/assets/${assetId}`;
 
   return (
     <main className="app">
@@ -228,7 +240,7 @@ function Workspace() {
             <button type="button" title="Save key" onClick={() => void mutate("Saving key", () => api<SecretStatus>("/api/secrets/openai", { method: "POST", body: JSON.stringify({ apiKey }) }), (next) => { setSecrets(next); setApiKey(""); })}><Save size={16} /></button>
             <button type="button" title="Clear key" onClick={() => void mutate("Clearing key", () => api<SecretStatus>("/api/secrets/openai", { method: "DELETE" }), setSecrets)}><X size={16} /></button>
           </div>
-          <p className={keyReady ? "ok" : "warn"}>{keyReady ? "OpenAI API key ready" : "Add your OpenAI API key before generating."}</p>
+          <p className={keyReady ? "ok" : "warn"}>{secrets.openAiApiKeyFromEnv ? "Generation uses the service OpenAI key." : keyReady ? "Generation uses your saved OpenAI key." : "Add your OpenAI API key before generating."}</p>
 
           <button
             type="button"
@@ -272,7 +284,7 @@ function Workspace() {
             <div className="refs">
               {activeProject?.references.map((reference) => (
                 <div className="ref" key={reference.id}>
-                  {reference.contentType.startsWith("image/") ? <img src={assetUrl(reference.assetId)} alt="" /> : <ImageIcon size={18} />}
+                  {reference.contentType.startsWith("image/") ? <AssetImage assetId={reference.assetId} request={request} /> : <ImageIcon size={18} />}
                   <span>{reference.name}</span>
                   <button type="button" onClick={() => void mutate("Removing reference", () => api<AppState>(`/api/references/${activeProject.id}/${reference.id}`, { method: "DELETE" }), setState)}><X size={14} /></button>
                 </div>
@@ -292,9 +304,7 @@ function Workspace() {
           <div className="gallery">
             {generations.length ? generations.map((generation) => (
               <article className="image-card" key={generation.id}>
-                <button type="button" className="image-frame" onClick={() => window.open(assetUrl(generation.assetId), "_blank", "noopener,noreferrer")}>
-                  <img src={assetUrl(generation.assetId)} alt="" />
-                </button>
+                <AssetImage assetId={generation.assetId} request={request} expandable />
                 <div className="card-meta">
                   <button type="button" className={selectedIds.includes(generation.id) ? "selected" : ""} disabled={generation.kind === "final"} onClick={() => setSelectedIds((current) => current.includes(generation.id) ? current.filter((id) => id !== generation.id) : [...current, generation.id])}>
                     {selectedIds.includes(generation.id) ? <SquareCheck size={16} /> : <Square size={16} />}
@@ -309,6 +319,36 @@ function Workspace() {
       </section>
     </main>
   );
+}
+
+function AssetImage({ assetId, request, expandable }: {
+  assetId: string;
+  request: (path: string, init?: RequestInit) => Promise<Response>;
+  expandable?: boolean;
+}) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl = "";
+    setUrl("");
+    void request(`/api/assets/${encodeURIComponent(assetId)}`, { signal: controller.signal })
+      .then(response => response.blob())
+      .then(blob => {
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => { /* A missing preview leaves the placeholder in place. */ });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [assetId, request]);
+
+  const image = url ? <img src={url} alt="" /> : <ImageIcon size={18} />;
+  return expandable
+    ? <button type="button" className="image-frame" disabled={!url} onClick={() => window.open(url, "_blank", "noopener,noreferrer")}>{image}</button>
+    : image;
 }
 
 function Metric({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {

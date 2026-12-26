@@ -5,12 +5,12 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
-using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using Microsoft.IdentityModel.Tokens;
+using Mtn.Access;
 using SkiaSharp;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -19,15 +19,17 @@ var workOs = WorkOsOptions.FromConfiguration(builder.Configuration);
 var persistence = PixlForgePersistenceOptions.FromConfiguration(builder.Configuration, builder.Environment);
 
 builder.Services.AddOpenApi();
+builder.Services.AddMtnAccess("pixlforge");
 builder.Services.AddHttpClient("openai", client =>
 {
     client.Timeout = TimeSpan.FromMinutes(8);
 });
-builder.Services.AddSingleton(new PixlForgeStore(
+builder.Services.AddSingleton(_ => new PixlForgeStore(
     persistence.DataRoot,
     persistence.SqlConnectionString,
     persistence.AzureBlobConnectionString,
-    persistence.AzureBlobContainer));
+    persistence.AzureBlobContainer,
+    Environment.GetEnvironmentVariable("OPENAI_API_KEY")));
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("dev", policy =>
@@ -45,6 +47,7 @@ if (workOs.IsConfigured)
         .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         .AddJwtBearer(options =>
         {
+            options.MapInboundClaims = false;
             options.TokenValidationParameters = new TokenValidationParameters
             {
                 ValidateIssuer = true,
@@ -60,6 +63,13 @@ if (workOs.IsConfigured)
             };
             options.Events = new JwtBearerEvents
             {
+                OnTokenValidated = context =>
+                {
+                    if (context.Principal?.FindFirstValue("client_id") != workOs.ClientId ||
+                        string.IsNullOrWhiteSpace(context.Principal.FindFirstValue("sub")))
+                        context.Fail("Expected a PixlForge access token with a WorkOS subject.");
+                    return Task.CompletedTask;
+                },
                 OnAuthenticationFailed = context =>
                 {
                     var logger = context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("WorkOSJwt");
@@ -90,6 +100,45 @@ if (workOs.IsConfigured)
     app.UseAuthorization();
 }
 
+// Run before minimal API model binding can read or spool uploaded files.
+app.Use(async (context, next) =>
+{
+    if (!context.Request.Path.StartsWithSegments("/api") ||
+        context.GetEndpoint()?.Metadata.GetMetadata<IAllowAnonymous>() is not null)
+    {
+        await next(context);
+        return;
+    }
+
+    context.Response.Headers.CacheControl = "no-store";
+    var decision = AccessDecision.Unavailable;
+    if (workOs.IsConfigured)
+    {
+        var subject = context.User.FindFirstValue("sub");
+        if (context.User.Identity?.IsAuthenticated != true || string.IsNullOrWhiteSpace(subject))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+        decision = await context.RequestServices.GetRequiredService<IMtnAccess>()
+            .CheckAsync(subject, context.RequestAborted);
+    }
+    if (decision != AccessDecision.Allowed)
+    {
+        var denied = decision == AccessDecision.Denied;
+        context.Response.ContentType = "text/plain; charset=utf-8";
+        context.Response.StatusCode = denied ? StatusCodes.Status403Forbidden : StatusCodes.Status503ServiceUnavailable;
+        if (!denied) context.Response.Headers.RetryAfter = "30";
+        await context.Response.WriteAsync(denied
+            ? "Your MTN ID needs an invitation to use PixlForge."
+            : "PixlForge could not verify access. Please try again shortly.");
+        return;
+    }
+
+    try { await next(context); }
+    catch (ProjectNotFoundException) { context.Response.StatusCode = StatusCodes.Status404NotFound; }
+});
+
 var api = app.MapGroup("/api");
 if (workOs.IsConfigured)
 {
@@ -101,7 +150,7 @@ app.MapGet("/api/auth/config", () => Results.Ok(new
     configured = workOs.IsConfigured,
     clientId = workOs.ClientId,
     apiHostname = workOs.ApiHostname
-}));
+})).AllowAnonymous();
 
 app.MapGet("/api/auth/debug", (HttpContext context) =>
 {
@@ -123,14 +172,14 @@ app.MapGet("/api/auth/debug", (HttpContext context) =>
         expectedIssuers = new[] { "https://api.workos.com/", "https://api.workos.com" },
         jwks = workOs.JwksUri
     });
-});
+}).AllowAnonymous();
 
 app.MapGet("/api/health", () => Results.Ok(new
 {
     app = "PixlForge",
     status = "ok",
     utc = DateTimeOffset.UtcNow
-}));
+})).AllowAnonymous();
 
 api.MapGet("/me", (ClaimsPrincipal user) => Results.Ok(UserProfile.From(user)));
 api.MapGet("/state", async (ClaimsPrincipal user, PixlForgeStore store) => Results.Ok(await store.Load(UserKey(user))));
@@ -170,8 +219,7 @@ api.MapPost("/generate", async (
     var userKey = UserKey(user);
     var state = await store.SetActiveProject(userKey, request.ProjectId);
     var settings = await store.UpdateSettings(userKey, request.Settings);
-    var project = state.Projects.FirstOrDefault(project => project.Id == request.ProjectId)
-        ?? throw new InvalidOperationException("Project not found.");
+    var project = state.Projects.First(project => project.Id == request.ProjectId);
     var apiKey = await store.GetOpenAiApiKey(userKey);
     if (string.IsNullOrWhiteSpace(apiKey))
     {
@@ -244,9 +292,9 @@ api.MapPost("/upscale", async (ClaimsPrincipal user, PixlForgeStore store, Upsca
 api.MapDelete("/generations/{generationId}", async (ClaimsPrincipal user, PixlForgeStore store, string generationId) =>
     Results.Ok(await store.DeleteGeneration(UserKey(user), generationId)));
 
-app.MapGet("/api/assets/{assetId}", async (PixlForgeStore store, string assetId) =>
+api.MapGet("/assets/{assetId}", async (ClaimsPrincipal user, PixlForgeStore store, string assetId) =>
 {
-    var asset = await store.ResolveAsset(assetId);
+    var asset = await store.ResolveAsset(UserKey(user), assetId);
     if (asset is null) return Results.NotFound();
     return Results.File(asset.Stream, asset.ContentType);
 });
@@ -256,7 +304,7 @@ app.Run();
 
 static string UserKey(ClaimsPrincipal user)
 {
-    var id = user.FindFirstValue(ClaimTypes.NameIdentifier) ?? user.FindFirstValue("sub") ?? "anonymous";
+    var id = user.FindFirstValue("sub") ?? throw new InvalidOperationException("Missing WorkOS subject.");
     return Convert.ToHexString(Encoding.UTF8.GetBytes(id)).ToLowerInvariant();
 }
 
@@ -301,15 +349,19 @@ static string ReadOpenAiError(string json, System.Net.HttpStatusCode statusCode)
     }
 }
 
+sealed class ProjectNotFoundException : Exception;
+
 sealed class PixlForgeStore
 {
     private readonly string dataRoot;
     private readonly SqlStateStore? sql;
     private readonly BlobContainerClient? blobContainer;
+    private readonly string? serviceApiKey;
 
-    public PixlForgeStore(string dataRoot, string sqlConnectionString, string azureBlobConnectionString, string azureBlobContainer)
+    public PixlForgeStore(string dataRoot, string sqlConnectionString, string azureBlobConnectionString, string azureBlobContainer, string? serviceApiKey)
     {
         this.dataRoot = dataRoot;
+        this.serviceApiKey = serviceApiKey;
         Directory.CreateDirectory(dataRoot);
         sql = string.IsNullOrWhiteSpace(sqlConnectionString) ? null : new SqlStateStore(sqlConnectionString);
         if (!string.IsNullOrWhiteSpace(azureBlobConnectionString) && !string.IsNullOrWhiteSpace(azureBlobContainer))
@@ -404,10 +456,13 @@ sealed class PixlForgeStore
         return state;
     }
 
+    private static PixlForgeProject RequireProject(PixlForgeState state, string projectId) =>
+        state.Projects.FirstOrDefault(project => project.Id == projectId) ?? throw new ProjectNotFoundException();
+
     public async Task<PixlForgeState> SetActiveProject(string userKey, string projectId)
     {
         var state = await Load(userKey);
-        if (!state.Projects.Any(project => project.Id == projectId)) throw new InvalidOperationException("Project not found.");
+        RequireProject(state, projectId);
         state.ActiveProjectId = projectId;
         await Save(userKey, state);
         return state;
@@ -416,6 +471,7 @@ sealed class PixlForgeStore
     public async Task<PixlForgeState> DeleteProject(string userKey, string projectId)
     {
         var state = await Load(userKey);
+        RequireProject(state, projectId);
         if (state.Projects.Count <= 1) throw new InvalidOperationException("At least one project is required.");
         state.Projects = state.Projects.Where(project => project.Id != projectId).ToList();
         state.Generations = state.Generations.Where(generation => generation.ProjectId != projectId).ToList();
@@ -429,8 +485,7 @@ sealed class PixlForgeStore
     public async Task<PixlForgeState> AddReferenceFiles(string userKey, string projectId, IFormFileCollection files)
     {
         var state = await Load(userKey);
-        var project = state.Projects.FirstOrDefault(project => project.Id == projectId)
-            ?? throw new InvalidOperationException("Project not found.");
+        var project = RequireProject(state, projectId);
         var referenceRoot = Path.Combine(ProjectRoot(userKey, projectId), "references");
         Directory.CreateDirectory(referenceRoot);
 
@@ -476,8 +531,7 @@ sealed class PixlForgeStore
     public async Task<PixlForgeState> RemoveReference(string userKey, string projectId, string referenceId)
     {
         var state = await Load(userKey);
-        var project = state.Projects.FirstOrDefault(project => project.Id == projectId)
-            ?? throw new InvalidOperationException("Project not found.");
+        var project = RequireProject(state, projectId);
         var reference = project.References.FirstOrDefault(candidate => candidate.Id == referenceId);
         if (reference is not null)
         {
@@ -512,6 +566,7 @@ sealed class PixlForgeStore
     public async Task<List<ImageGeneration>> SaveOpenAiGenerations(string userKey, string projectId, string prompt, PixlForgeSettings settings, List<OpenAiImageData> images)
     {
         var state = await Load(userKey);
+        RequireProject(state, projectId);
         var outputRoot = Path.Combine(ProjectRoot(userKey, projectId), "generations", DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss"));
         Directory.CreateDirectory(outputRoot);
         var batchId = Guid.NewGuid().ToString("n");
@@ -551,6 +606,7 @@ sealed class PixlForgeStore
     public async Task<List<ImageGeneration>> Upscale(string userKey, string projectId, List<string> generationIds)
     {
         var state = await Load(userKey);
+        RequireProject(state, projectId);
         var selected = state.Generations
             .Where(generation => generation.ProjectId == projectId && generation.Kind != "final" && generationIds.Contains(generation.Id))
             .ToList();
@@ -614,7 +670,7 @@ sealed class PixlForgeStore
 
     public async Task<SecretStatus> GetSecretStatus(string userKey)
     {
-        var envKey = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENAI_API_KEY"));
+        var envKey = !string.IsNullOrWhiteSpace(serviceApiKey);
         var saved = sql is not null
             ? !string.IsNullOrWhiteSpace(await sql.LoadSecret(userKey, "openai-api-key")) || File.Exists(OpenAiKeyPath(userKey))
             : File.Exists(OpenAiKeyPath(userKey));
@@ -623,8 +679,7 @@ sealed class PixlForgeStore
 
     public async Task<string> GetOpenAiApiKey(string userKey)
     {
-        var envKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-        if (!string.IsNullOrWhiteSpace(envKey)) return envKey.Trim();
+        if (!string.IsNullOrWhiteSpace(serviceApiKey)) return serviceApiKey.Trim();
         if (sql is not null)
         {
             var saved = await sql.LoadSecret(userKey, "openai-api-key");
@@ -661,8 +716,13 @@ sealed class PixlForgeStore
         return await GetSecretStatus(userKey);
     }
 
-    public async Task<ResolvedAsset?> ResolveAsset(string assetId)
+    public async Task<ResolvedAsset?> ResolveAsset(string userKey, string assetId)
     {
+        // Asset IDs identify storage locations. Only the owner's current project state grants access.
+        var state = await Load(userKey);
+        if (!state.Projects.Any(p => p.References.Any(r => r.AssetId == assetId)) &&
+            !state.Generations.Any(g => g.AssetId == assetId)) return null;
+
         if (TryGetBlobName(assetId, out var blobName) && blobContainer is not null)
         {
             var blob = blobContainer.GetBlobClient(blobName);
@@ -861,7 +921,7 @@ static class PixlForgeHelpers
 sealed record UserProfile(string? Subject, string? Email, string? OrganizationId, string? Role, string[] Permissions)
 {
     public static UserProfile From(ClaimsPrincipal user) => new(
-        user.FindFirstValue(ClaimTypes.NameIdentifier) ?? user.FindFirstValue("sub"),
+        user.FindFirstValue("sub"),
         user.FindFirstValue(ClaimTypes.Email) ?? user.FindFirstValue("email"),
         user.FindFirstValue("org_id"),
         user.FindFirstValue(ClaimTypes.Role) ?? user.FindFirstValue("role"),
